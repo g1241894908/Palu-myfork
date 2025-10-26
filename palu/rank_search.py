@@ -57,7 +57,7 @@ def calib_fisher_info(model, calib_loader, device, use_cache=True):
     for name, module in model.named_modules():
         if isinstance(module, nn.Linear) and "attn" in name: # 给每个含有attn的线性层放置标量0
             module.fisher_info = 0 #每个module都是不同的实体，这里给每一个module加上一个属性
-
+    model.config.use_cache = False  #!! add for cache decrease
     # get fisher info
     for batch in tqdm(calib_loader):
         input_ids = batch["input_ids"][:, :-1].to(model.device)
@@ -106,7 +106,7 @@ def rank_search(model: nn.Module, tokenizer, args):
         return select_result, rank_sum, total_rank    
     elif args.search_method == "fisher":
         # Prepare Fisher information
-        calib_loader = get_calib_data(args.calib_dataset, tokenizer, args.model_id, 2048, seqlen=args.calib_seqlen)
+        calib_loader = get_calib_data(args.calib_dataset, tokenizer, args.model_id, 2048, seqlen=args.calib_seqlen) #!2048
         calib_fisher_info(model, calib_loader, torch.device(args.device), args.use_cache)
         
         

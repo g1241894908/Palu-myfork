@@ -133,3 +133,4 @@ if __name__ == "__main__":
     logger.add(lambda msg: tqdm.write(msg, end=""), colorize=True, level="INFO" if not args.verbose else "DEBUG")
     
     compress(args)
+    
