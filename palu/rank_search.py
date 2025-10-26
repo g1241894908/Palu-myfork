@@ -34,7 +34,7 @@ def split_values(data, group_number):
 
 
 def calib_fisher_info(model, calib_loader, device, use_cache=True):
-    model.half()
+    model.half() # 前向传播使用FP16加速
     model.to(device)
     model_id = model.config._name_or_path
     cache_file = f"cache/{model_id.replace('/','_')}_calib_fisher_info.pt"
@@ -47,21 +47,21 @@ def calib_fisher_info(model, calib_loader, device, use_cache=True):
         all_fisher_info = torch.load(cache_file, map_location="cpu")
         for name, module in model.named_modules():
             if isinstance(module, nn.Linear) and "attn" in name:
-                module.fisher_info = all_fisher_info[name].to(module.weight.device)
+                module.fisher_info = all_fisher_info[name].to(module.weight.device)# 有fish缓存就直接放到模型里面
         return
-    model.eval()
+    model.eval() #关闭dropout
 
     logger.info(f"[Fisher] No cache_file={cache_file}", fg="red")
     logger.info(f"[Fisher] Create fisher info list...", fg="yellow")
 
     for name, module in model.named_modules():
-        if isinstance(module, nn.Linear) and "attn" in name:
-            module.fisher_info = 0
+        if isinstance(module, nn.Linear) and "attn" in name: # 给每个含有attn的线性层放置标量0
+            module.fisher_info = 0 #每个module都是不同的实体，这里给每一个module加上一个属性
 
     # get fisher info
     for batch in tqdm(calib_loader):
         input_ids = batch["input_ids"][:, :-1].to(model.device)
-        labels = batch["input_ids"][:, 1:].to(model.device)
+        labels = batch["input_ids"][:, 1:].to(model.device)#这里label右移动是做自回归训练的交叉熵
         out = model(input_ids=input_ids, labels=labels)
         out[0].backward()
         for name, module in model.named_modules():
@@ -85,18 +85,20 @@ def calib_fisher_info(model, calib_loader, device, use_cache=True):
 
 def rank_search(model: nn.Module, tokenizer, args):
     logger.info(f"[Rank search] Do rank searching. Search method: {args.search_method}", fg="yellow")
-    if args.search_method == "uniform":
+    if args.search_method == "uniform": #直接用用户设置的压缩率默认分给每一个组的Wk Wv，会取整一下
         target_model_class = AVAILABLE_MODELS[model.config.model_type]["ModelForCausalLM"]
         total_rank = 0
         select_result = {}
         info = target_model_class.get_kv_info(model, args.head_group_size)
         
         for name, module in model.named_modules():
-            if "k_proj" in name or "v_proj" in name:                
-                module_rank = info.num_lr_groups * info.lr_group_dims
+            if "k_proj" in name or "v_proj" in name:  #找到了Wk和Wv
+                #对任一层的 k_proj / v_proj，权重形状通常是
+                #[out_features, in_features] = [num_key_value_heads * head_dim, hidden_size]
+                module_rank = info.num_lr_groups * info.lr_group_dims  #因为这个维度小于 hidden size
                 total_rank += module_rank
                 
-                select_result.update({name: [info.lr_group_dims*args.param_ratio_target] * info.num_lr_groups})
+                select_result.update({name: [info.lr_group_dims*args.param_ratio_target] * info.num_lr_groups}) #每个kv分配一个初始秩序值
 
         select_result = rounding_search_result(select_result)
         rank_sum = sum([sum(v) for k, v in select_result.items()])
@@ -117,18 +119,18 @@ def rank_search(model: nn.Module, tokenizer, args):
         info = target_model_class.get_kv_info(model, args.head_group_size)
         for name, module in model.named_modules():
             if "k_proj" in name or "v_proj" in name:
-                module_rank = info.num_lr_groups * info.lr_group_dims
+                module_rank = info.num_lr_groups * info.lr_group_dims # 返回模型有多个head groups
                 total_rank += module_rank
                 
                 select_result.update({name: [info.lr_group_dims] * info.num_lr_groups})
                 
-                fisher = module.fisher_info.reshape(info.num_lr_groups, -1, module.in_features)
+                fisher = module.fisher_info.reshape(info.num_lr_groups, -1, module.in_features)  #原来是multi head KV在一起，现在按照组数分开
                 if not torch.isfinite(fisher).all():
                     logger.info(fisher)
                 
                 fisher_list = [torch.mean(fisher[i]).item() for i in range(info.num_lr_groups)]
-                fisher_info_dict.update({name: fisher_list})
-                fisher_sum += sum(fisher_list)
+                fisher_info_dict.update({name: fisher_list}) #每一层都建了一个list，包含每一组的梯度的均值
+                fisher_sum += sum(fisher_list)  #同时计算所有层所有组的总和
 
 
         target_rank = total_rank * args.param_ratio_target
@@ -139,15 +141,15 @@ def rank_search(model: nn.Module, tokenizer, args):
         for name, fisher in fisher_info_dict.items():
             ranks = []
             for i in range(len(fisher)):
-                rank_float = target_rank * fisher[i] / fisher_sum
+                rank_float = target_rank * fisher[i] / fisher_sum #给每一组分配单独的比例的秩序
                 
                 ranks.append(rank_float)
                 indexes.append((name, i))
-                select_result[name][i] = min(select_result[name][i], math.floor(rank_float))
+                select_result[name][i] = min(select_result[name][i], math.floor(rank_float)) # 因为可能分配的比例超过这个组的秩，所以要限制
 
             select_result_float.update({name: ranks})
                 
-        indexes = sorted(indexes, key=lambda x: select_result_float[x[0]][x[1]] - select_result[x[0]][x[1]])
+        indexes = sorted(indexes, key=lambda x: select_result_float[x[0]][x[1]] - select_result[x[0]][x[1]]) # 就是上面是浮点分配，这里就是分配+1秩
         dif = target_rank - sum([sum(v) for k, v in select_result.items()])
 
 

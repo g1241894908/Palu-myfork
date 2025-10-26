@@ -14,16 +14,16 @@ def compress(args):
     set_seed(args.seed)
     # load model and tokenizer
     logger.info("Loading model and tokenizer...")
-    model, tokenizer = load_model_and_tokenizer(args.model_id)
+    model, tokenizer = load_model_and_tokenizer(args.model_id) #根据模型名字加载模型和分词器
     model.to(torch.device(args.device))
     # Step 1: Perform rank selection to get layer-wise compression rate
-    search_results, rank_sum, total_rank = rank_search(model, tokenizer, args)
+    search_results, rank_sum, total_rank = rank_search(model, tokenizer, args) #看看怎么做的
     # Step 2: Compress models
     compress_model(model, tokenizer, args, args.device, search_results)
     
     if args.dump_huggingface_model:
         save_folder = f"{args.model_id.split('/')[-1]}_ratio-{args.param_ratio_target}_gs-{args.head_group_size}-{args.search_method}-{args.decompose_method}"
-        dump_to_huggingface_repos(model, tokenizer, save_folder, args)
+        dump_to_huggingface_repos(model, tokenizer, save_folder, args) #就可以下次导入了
         logger.info(f"Huggingface model is saved to {save_folder}", fg="green")
     
 if __name__ == "__main__":

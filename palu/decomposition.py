@@ -15,7 +15,7 @@ def find_layers(module, layers=[nn.Conv2d, nn.Linear], name=''):
         res.update(find_layers(
             child, layers=layers, name=name + '.' + name1 if name != '' else name1
         ))
-    return res
+    return res #model.layers.0.self_attn.k_proj': <nn.Linear ...>, 为了得到模型的完整路径
 
 @torch.no_grad()
 def get_whiten_scale_matrix(model, tokenizer, args, dev):
@@ -60,7 +60,7 @@ def get_whiten_scale_matrix(model, tokenizer, args, dev):
             for name in subset:
                 if name in scaling_matrics[i]:
                     scaling_diag_matrix = scaling_matrics[i][name]
-                    subset[name].scaling_diag_matrix = scaling_diag_matrix
+                    subset[name].scaling_diag_matrix = scaling_diag_matrix #这里存储的是L
 
         return 
     
@@ -73,20 +73,20 @@ def get_whiten_scale_matrix(model, tokenizer, args, dev):
     use_cache = model.config.use_cache
     model.config.use_cache = False
     #FIXME: This is not a good implementation...
-    if "llama" in model_id or "mistral" in model_id or "vicuna" in model_id or "longchat":
+    if "llama" in model_id or "mistral" in model_id or "vicuna" in model_id or "longchat":#!! why not having qwen model
         layers = model.model.layers
     elif "opt" in model_id:
         layers = model.model.decoder.layers
     model.model.embed_tokens = model.model.embed_tokens.to(dev)
     model.model.norm = model.model.norm.to(dev)
-    layers[0] = layers[0].to(dev)
+    layers[0] = layers[0].to(dev)#把decoder的第一层搬运到GPU 为了抓住输入的数据
 
     dtype = next(iter(model.parameters())).dtype
     inps = torch.zeros(
         (len(calib_loader), 2048, model.config.hidden_size), dtype=dtype, device=dev
     )
     cache = {'i': 0, 'attention_mask': None, "position_ids": None}
-    class Catcher(nn.Module):
+    class Catcher(nn.Module): #这个类存着所有的token的第0层输入
         def __init__(self, module):
             super().__init__()
             self.module = module
@@ -94,14 +94,14 @@ def get_whiten_scale_matrix(model, tokenizer, args, dev):
             inps[cache['i']] = inp
             cache['i'] += 1
             if cache['attention_mask'] is None:
-                cache['attention_mask'] = kwargs['attention_mask']
-                cache['position_ids'] = kwargs['position_ids']
+                cache['attention_mask'] = kwargs['attention_mask']#统计白化输入时，要确保 attention_mask 保留
+                cache['position_ids'] = kwargs['position_ids']#每个 token 的位置信息
             else:
                 cache['attention_mask'] = torch.cat((cache['attention_mask'], kwargs['attention_mask']), dim=0)
                 cache['position_ids'] = torch.cat((cache['position_ids'], kwargs['position_ids']), dim=0)
             raise ValueError
     
-    layers[0] = Catcher(layers[0])
+    layers[0] = Catcher(layers[0]) #把第一层变成我的自定义层，这样就可以获取到经过tokenizer和embeding的decorder输入了
     for batch in calib_loader:
         try:
             batch = {k: v.to(model.device) for k, v in batch.items()}
@@ -109,7 +109,7 @@ def get_whiten_scale_matrix(model, tokenizer, args, dev):
         except ValueError:
             pass
     
-    layers[0] = layers[0].module
+    layers[0] = layers[0].module #恢复回去原来的模型
     layers[0] = layers[0].cpu()
     model.model.embed_tokens = model.model.embed_tokens.cpu()
     model.model.norm = model.model.norm.cpu()
@@ -119,23 +119,23 @@ def get_whiten_scale_matrix(model, tokenizer, args, dev):
     position_ids = cache['position_ids']
     scaling_matrices = []
     logger.info("[Decomposition] Start to calculate the scaling matrix in layer-wise manner...")
-    for i in tqdm(range(len(layers))):
+    for i in tqdm(range(len(layers))):#每个decoder层要推理得到所有的L
         layer = layers[i].to(dev)
-        subset = find_layers(layer)
-        def hook(module, input, output):
+        subset = find_layers(layer) #取出第一层的所有子nn层
+        def hook(module, input, output): 
             inp = input[0].detach().float()
             if inp.dim() == 2:
                 inp = inp.unsqueeze(0)
-            adds = torch.matmul(inp.transpose(1,2), inp)
-            adds_sum = torch.sum(adds, dim=0)
+            adds = torch.matmul(inp.transpose(1,2), inp) # X.T*X
+            adds_sum = torch.sum(adds, dim=0) # batch 维度累加
             module.scaling_diag_matrix += adds_sum
             del inp, adds, adds_sum, output
             torch.cuda.empty_cache()
         handles = []
         for name in subset:
             subset[name].scaling_diag_matrix = 0
-            handles.append(subset[name].register_forward_hook(hook))
-        for j in range(inps.shape[0]):
+            handles.append(subset[name].register_forward_hook(hook))#对每个子层做一个钩子前向传播
+        for j in range(inps.shape[0]):#一层层推进，这样就把subset[name].scaling_diag_matrix全部计算好了
             outs[j] = layer(inps[j].unsqueeze(0), attention_mask=attention_masks, position_ids=position_ids[0].unsqueeze(0))[0]
         for h in handles:
             h.remove()
@@ -144,12 +144,12 @@ def get_whiten_scale_matrix(model, tokenizer, args, dev):
             subset[name].scaling_diag_matrix = subset[name].scaling_diag_matrix.cpu()
         torch.cuda.empty_cache()
         layer_scaling_matrices = {}
-        for name in subset:
+        for name in subset:#对KV层
             if not ("k_proj" in name or "v_proj" in name):
                 continue
             raw_scaling_diag_matrix = subset[name].scaling_diag_matrix.double().cuda()
             try:
-                scaling_diag_matrix = torch.linalg.cholesky(raw_scaling_diag_matrix).float()
+                scaling_diag_matrix = torch.linalg.cholesky(raw_scaling_diag_matrix).float()# 对KV层的对角XT*X 分解得到L
                 subset[name].scaling_diag_matrix = scaling_diag_matrix
             except Exception as e:
                 logger.warning("eigen scaling_diag_matrix is not positive!")
@@ -169,7 +169,7 @@ def get_whiten_scale_matrix(model, tokenizer, args, dev):
                 del eigenvalues
                 subset[name].scaling_diag_matrix = scaling_diag_matrix
             try:
-                scaling_matrix_inv = torch.linalg.inv(scaling_diag_matrix)
+                scaling_matrix_inv = torch.linalg.inv(scaling_diag_matrix)#求逆准备乘上Wk
             except Exception as e:
                 logger.warning("scaling_diag_matrix is not full rank!")
                 reg_inv =  1e-3 * torch.eye(scaling_diag_matrix.shape[0]).cuda() 
@@ -185,7 +185,7 @@ def get_whiten_scale_matrix(model, tokenizer, args, dev):
         inps = outs
         torch.cuda.empty_cache()
         
-    model.config.use_cache = use_cache
+    model.config.use_cache = use_cache #保存好所有的L
     if args.use_cache:
         torch.save(scaling_matrices, cache_file)
         logger.info(f"Save the whiten scale matrix dict to:  {cache_file}")
@@ -195,8 +195,8 @@ def compress_model_whiten(model, tokenizer, args, dev, selection_result):
     # NOTE(brian1009): Prepare whiten scaling matrix
     get_whiten_scale_matrix(model, tokenizer, args, dev)
     # Compress the model
-    module_dict = {name: module for name, module in model.named_modules()}
-    full_name_dict = {module: name for name, module in model.named_modules()}
+    module_dict     = {name: module for name, module in model.named_modules()}
+    full_name_dict  = {module: name for name, module in model.named_modules()}
     linear_info = {}
     modules = [model]
     while len(modules) > 0:
@@ -223,7 +223,7 @@ def compress_model_whiten(model, tokenizer, args, dev, selection_result):
             raw_linear,
             selected_head_rank
         )
-        setattr(info["father"], info["name"],  head_wise_svd_linear)
+        setattr(info["father"], info["name"],  head_wise_svd_linear) #替换所有这些K V线性层
 
 def compress_model_svd(model, selection_result):
     logger.info("Compressing model with svd decomposition...")

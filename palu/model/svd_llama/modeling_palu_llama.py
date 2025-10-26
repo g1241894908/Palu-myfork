@@ -37,9 +37,9 @@ class PaluLlamaForCausalLM(LlamaForCausalLM):
     @staticmethod
     def get_kv_info(llama: LlamaForCausalLM, num_heads_in_lr_groups: int):
         num_lr_groups = llama.config.num_attention_heads // num_heads_in_lr_groups
-        num_lr_kv_groups = llama.config.num_key_value_heads // num_heads_in_lr_groups
+        num_lr_kv_groups = llama.config.num_key_value_heads // num_heads_in_lr_groups #配置的head总头数 / 分组数，多组进行降维可能效果好
         head_dim = llama.config.hidden_size // llama.config.num_attention_heads
-        lr_group_dims = head_dim * num_heads_in_lr_groups
+        lr_group_dims = head_dim * num_heads_in_lr_groups #每个头组的维度大小
         
         if num_lr_groups * num_heads_in_lr_groups != llama.config.num_attention_heads:
             raise ValueError(

@@ -36,7 +36,7 @@ def _per_head_whiten_decomposition_from_weight(weight, scaling_diag_matrix, rank
 def _per_head_decomposition_from_weight(weight, rank):
     original_dtype = weight.dtype
     # Get weight matrix decomposed
-    U, S, Vt = torch.linalg.svd(weight.to(torch.float32), full_matrices=False)
+    U, S, Vt = torch.linalg.svd(weight.to(torch.float32), full_matrices=False)#这里的奇异值已经按从大到小排好了
 
     # Low rank approximation to the target rank
     U = U[:, :rank]
@@ -147,7 +147,7 @@ class HeadwiseLowRankModule(nn.Module):
         hadamard = False
     ):
         #self.latent_quantizer = Quantizer(n_bits, group_size, sym, clip_ratio, hadamard)
-        self.latent_quantizer = Quantizer(n_bits, group_size, sym, clip_ratio)
+        self.latent_quantizer = Quantizer(n_bits, group_size, sym, clip_ratio)#缓存量化后的KV在模型的past_key_values那边操作，这些改动通常在模型的注意力实现里完成（比如自定义 modeling_palu_llama 的 SelfAttention.forward
         if hadamard:
             self.fused_hadamard_matrix()
         self.quantized_latents = True
@@ -204,12 +204,12 @@ class HeadwiseLowRankModule(nn.Module):
         return new_module
     
     @staticmethod
-    def from_linear(
+    def from_linear( #如果是普通svd就走这个构造
         old_module: nn.Linear,
         ranks: list,
     ):
         new_module = HeadwiseLowRankModule(ranks, old_module.in_features, old_module.out_features, bias=old_module.bias is not None)
-        w = old_module.weight.data.reshape(len(ranks), -1, old_module.in_features)
+        w = old_module.weight.data.reshape(len(ranks), -1, old_module.in_features) #这里是在分组吗
         if old_module.bias is not None:
             b = old_module.bias.data.reshape(len(ranks), -1)
         wl = []

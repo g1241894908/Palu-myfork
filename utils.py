@@ -8,10 +8,13 @@ from transformers import AutoTokenizer, AutoModelForCausalLM, GenerationConfig
 
 
 def get_obj_from_str(string, reload=False):
+    # 1. 把字符串按最后一个'.'分开，得到 "palu.model" 和 "PaluLlamaForCausalLM"
     module, cls = string.rsplit(".", 1)
+    # 2. (可选) 如果需要，重新加载这个模块，确保用到最新代码
     if reload:
         module_imp = importlib.import_module(module)
         importlib.reload(module_imp)
+    # 3. 导入 "palu.model" 模块，然后获取该模块中名为 "PaluLlamaForCausalLM" 的那个对象
     return getattr(importlib.import_module(module, package=None), cls)
 
 # Set seed for reproducibility
@@ -22,6 +25,7 @@ def set_seed(seed=0):
 
 def get_model_numel(model):
     param_cnt = 0
+    # 遍历模型中所有的子模块 (比如每一层 layer, 每一个 linear)
     for name, module in model.named_modules():
         if hasattr(module, '_nelement'):
             param_cnt += module._nelement()
@@ -29,23 +33,29 @@ def get_model_numel(model):
 
 def get_model_size(model):
     param_size = 0
+    # 1. 遍历所有可训练的“参数” (weights)
     for param in model.parameters():
+        # 总大小 = 参数数量 * 每个参数占用的字节数 (比如 float16 是 2 字节)
         param_size += param.nelement() * param.element_size()
     buffer_size = 0
+    # 2. 遍历所有“缓冲区” (buffers)，这些是模型需要但不可训练的状态
     for buffer in model.buffers():
         buffer_size += buffer.nelement() * buffer.element_size()
-
+    # 3. 总字节数 / (1024*1024*1024) 得到 GB
     size_all_mb = (param_size + buffer_size) / 1024**3
     return size_all_mb
 
 
 def get_module_by_name(module, module_name):
+    # 1. 把 "model.layers.0.self_attn.q_proj" 拆分成一个列表
     names = module_name.split(sep='.')
+    # 2. 从 'module' (顶层模型) 开始，依次 getattr('model'), getattr('layers'), 
+    #    getattr('0'), ... 直到找到最后一个
     return reduce(getattr, names, module)
 
 
 
-def dump_to_huggingface_repos(model, tokenizer, save_path, args):
+def dump_to_huggingface_repos(model, tokenizer, save_path, args): #打包成hugging face的格式，保存在本地的
     tokenizer.save_pretrained(save_path)
     #model.generation_config = Gene
     #if "vicuna" in model.config._name_or_path.lower() or "longchat" in model.config._name_or_path.lower():
@@ -53,7 +63,7 @@ def dump_to_huggingface_repos(model, tokenizer, save_path, args):
     #    model.config.generation_config = GenerationConfig(temperature=1.0, top_p=1.0)
     model.save_pretrained(save_path)
     config = model.config.to_dict()
-    config["head_wise_ranks"] = {}
+    config["head_wise_ranks"] = {}# <--- 保存压缩信息
     for name, module in model.named_modules():
         if isinstance(module, HeadwiseLowRankModule):
             config["head_wise_ranks"][name] = module.ranks
@@ -83,10 +93,10 @@ def load_model_and_tokenizer(model_name_or_path, use_flash_attn2=False):
     )
     model = AutoModelForCausalLM.from_pretrained(
         model_name_or_path,
-        torch_dtype=torch.float16,
+        torch_dtype=torch.float16, #分配权重空间
         trust_remote_code=True,
-        device_map="auto",
-        attn_implementation="flash_attention_2" if use_flash_attn2 else "sdpa",
+        device_map="auto",   #多卡映射
+        attn_implementation="flash_attention_2" if use_flash_attn2 else "sdpa", #配置的是算子的形式
     )
     model.eval()
     # Fix the bug in generation configs
